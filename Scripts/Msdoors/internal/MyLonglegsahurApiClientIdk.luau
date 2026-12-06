@@ -6,13 +6,14 @@ local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 
 local BASE_URL = "https://msrpc.msdoors-gg.workers.dev"
 local API = BASE_URL .. "/api/v1/discord"
-local WS_URL = "wss://msrpc.msdoors-gg.workers.dev/api/v1/discord/ws" --// OPEN SOURCED SOON!!!
+local WS_URL = "wss://msrpc.msdoors-gg.workers.dev/api/v1/discord/ws"
 local LOGIN_PREFIX = API .. "/login?p="
 local FILE_DIR = "msdoors/discord"
 local FILE_SESSION = FILE_DIR .. "/session.json"
 local LYRICS_DIR = FILE_DIR .. "/lyrics"
 local VERSION = "1.7.0"
 local RPC_START = DateTime.now().UnixTimestampMillis
+local RPC_INSTANCE = (HttpService:GenerateGUID(false):gsub("%-", ""))
 
 local ENV = (getgenv and getgenv()) or shared
 
@@ -58,7 +59,7 @@ local DEFAULTS = {
     POLL_INTERVAL = 3,
     PRESENCE_POLL = 3,
     RECONNECT_MAX = 5,
-    RPC_KEEPALIVE = 60,
+    RPC_KEEPALIVE = 8,
     RPC_DEBOUNCE = 1,
 }
 
@@ -67,12 +68,10 @@ local RANGES = {
     POLL_INTERVAL = { 3, 30 },
     PRESENCE_POLL = { 3, 30 },
     RECONNECT_MAX = { 1, 20 },
-    RPC_KEEPALIVE = { 20, 120 },
+    RPC_KEEPALIVE = { 5, 15 },
     RPC_DEBOUNCE = { 1, 10 },
 }
 
-
--- All these checks run on the server, I only included this to save client requests.
 local LIMITS = {
     session_start = { max = 3, window = 60 },
     session_result = { max = 25, window = 60 },
@@ -80,7 +79,7 @@ local LIMITS = {
     presence = { max = 25, window = 60 },
     lyrics = { max = 10, window = 60 },
     rpc_set = { max = 20, window = 60 },
-    rpc_keep = { max = 10, window = 60 },
+    rpc_keep = { max = 20, window = 60 },
 }
 
 local function fromEnv(getter)
@@ -853,9 +852,19 @@ local function rpcApplyState(state, patch, replace)
 end
 
 local function rpcCall(self, action, presence, limitName)
-    local body = { token = self.token, hwid = HWID, id = userId() }
+    local body = { token = self.token, hwid = HWID, id = userId(), instance = RPC_INSTANCE }
     if presence then body.presence = presence end
     return apiRequest("POST", "/rpc/" .. action, body, limitName)
+end
+
+local function rpcReset(self)
+    self._rpcOn = false
+    self._rpcGen = self._rpcGen + 1
+    self._rpcState = nil
+    self._rpcPatch = nil
+    self._rpcFull = false
+    self._rpcLive = false
+    self._rpcRetry = 0
 end
 
 local rpcFlush
@@ -888,6 +897,12 @@ local function rpcLoop(self, gen)
         task.wait(self.Config.RPC_KEEPALIVE)
         if not (self._rpcOn and self._rpcGen == gen and self.token) then break end
         local r = rpcCall(self, "keepalive", nil, "rpc_keep")
+        if r and r.replaced then
+            rpcReset(self)
+            setStatus(self, r.message or "RPC assumido por outra conexão.", "info")
+            emit(self, "rpcreplaced", r.message)
+            break
+        end
         if r and r.relogin then break end
         if r and r.success and r.active == false and self._rpcState then
             self._rpcLive = false
@@ -938,6 +953,13 @@ rpcFlush = function(self)
 
     self._rpcLive = false
     local msg = (data and data.message) or err or "Falha ao atualizar o RPC."
+
+    if data and data.replaced then
+        rpcReset(self)
+        setStatus(self, msg, "info")
+        emit(self, "rpcreplaced", msg)
+        return
+    end
 
     if data and data.relogin then
         self._rpcOn = false
